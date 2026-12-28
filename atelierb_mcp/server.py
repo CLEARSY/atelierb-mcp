@@ -473,6 +473,7 @@ async def list_tools(ctx, params) -> ListToolsResult:
                     "project_name": {"type": "string", "description": "Name of the project"},
                     "action": {
                         "type": "string",
+                        "enum": ["t", "po", "pr"],
                         "description": "t to typecheck, po to generate proof obligations, pr to prove",
                     },
                     "force": {

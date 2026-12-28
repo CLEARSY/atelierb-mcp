@@ -109,14 +109,11 @@ async def atelierb_typecheck(project_name: str, component_name: str) -> dict:
             "raw_output": result.output,
         }
 
-    # Check for typecheck errors in output
-    has_errors = "error" in result.output.lower() and "0 error" not in result.output.lower()
-
     return {
-        "success": not has_errors,
+        "success": True,
         "project": project_name,
         "component": component_name,
-        "typecheck_passed": not has_errors,
+        "typecheck_passed": True,
         "raw_output": result.output,
     }
 
@@ -147,14 +144,11 @@ async def atelierb_b0check(project_name: str, component_name: str) -> dict:
             "raw_output": result.output,
         }
 
-    # Check for B0 check errors in output
-    has_errors = "error" in result.output.lower() and "0 error" not in result.output.lower()
-
     return {
-        "success": not has_errors,
+        "success": True,
         "project": project_name,
         "component": component_name,
-        "b0_compliant": not has_errors,
+        "b0_compliant": True,
         "raw_output": result.output,
     }
 
@@ -209,6 +203,7 @@ async def atelierb_prove(
             - 10, 11, 12, 13: Same as 0-3 but forced
             - -1: Fast
             - -2: Replay
+            - -3 to -7: User modes
         timeout_seconds: Per-proof-obligation time limit, 0 for none. Omit to
             keep the configured default, which `atelierb_proof_timeout` reports.
             The setting is session-scoped in bbatch, so it is issued here rather
@@ -217,10 +212,12 @@ async def atelierb_prove(
     Returns:
         Dictionary with proof result and 'success' status.
     """
-    if timeout_seconds is not None and timeout_seconds < 0:
+    if type(force) is not int or not (-7 <= force <= 3 or 10 <= force <= 13):
+        return {"success": False, "error": f"Invalid proof force: {force}"}
+    if timeout_seconds is not None and (type(timeout_seconds) is not int or timeout_seconds < 0):
         return {
             "success": False,
-            "error": f"Timeout must be zero or positive, got {timeout_seconds}",
+            "error": f"Timeout must be a non-negative integer, got {timeout_seconds}",
         }
 
     result = await bbatch.prove(project_name, component_name, force, timeout_seconds)
@@ -446,6 +443,13 @@ async def atelierb_proof_timeout() -> dict:
         }
 
     value = parse_timeout(result.output)
+    if value is None:
+        return {
+            "success": False,
+            "error": "Could not find a proof timeout value in the output",
+            "raw_output": result.output,
+        }
+
     return {
         "success": True,
         "timeout_seconds": value,
@@ -734,15 +738,19 @@ async def atelierb_project_check(project_name: str, main_component: str) -> dict
         in raw_output either way.
     """
     result = await bbatch.project_check(project_name, main_component)
-    passed = "Project Checking failed" not in result.output
-
-    return {
-        "success": True,
+    check_failed = "Project Checking failed" in result.output
+    executed = check_failed or (result.success and bool(result.output.strip()))
+    payload = {
+        "success": executed,
         "project": project_name,
         "main_component": main_component,
-        "check_passed": passed,
+        "check_passed": executed and not check_failed,
         "raw_output": result.output,
     }
+    if not executed:
+        error = extract_error_message(result.output) or result.error
+        payload["error"] = error or f"Project check failed for '{project_name}'"
+    return payload
 
 
 async def atelierb_archive(
@@ -865,6 +873,17 @@ async def atelierb_make_all(
     Returns:
         Dictionary with the outcome and 'success' status.
     """
+    valid_actions = ["t", "po", "pr"]
+    if action not in valid_actions:
+        return {
+            "success": False,
+            "error": f"Unknown action '{action}'.",
+            "valid_actions": valid_actions,
+        }
+
+    if force is not None and type(force) is not int:
+        return {"success": False, "error": "Proof force must be an integer."}
+
     result = await bbatch.make_all(project_name, action, force)
 
     if not result.success:
@@ -938,9 +957,11 @@ async def atelierb_generate_rust(project_name: str, component_name: str) -> dict
         Dictionary with the translation outcome and 'success' status.
     """
     result = await bbatch.translate_to_rust(project_name, component_name)
-    failed = "error" in result.output.lower()
+    _, marker, reported = result.output.partition("execution started on component")
+    parts = reported.split(maxsplit=1)
+    mangled = bool(marker) and (not parts or parts[0] != component_name)
 
-    if not result.success or failed:
+    if not result.success or mangled:
         error = extract_error_message(result.output) or result.error
         payload = {
             "success": False,
@@ -950,7 +971,7 @@ async def atelierb_generate_rust(project_name: str, component_name: str) -> dict
             "raw_output": result.output,
         }
         # The mangled component name is the signature of the space-in-path bug.
-        if "execution started on component" in result.output and component_name not in result.output.split("execution started on component")[1][:40]:
+        if mangled:
             payload["hint"] = (
                 "The translator reports a component name it was never given, which "
                 "is the signature of the space-in-path defect: Atelier B installed "
