@@ -21,6 +21,8 @@
 import asyncio
 import logging
 import os
+import re
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -49,6 +51,17 @@ def _bbatch_env() -> dict[str, str]:
     return env
 
 
+def _output_indicates_error(output: str) -> bool:
+    """Match diagnostic lines and positive counts, not names such as ErrorHandler."""
+    return re.search(
+        r"(?<![\w*])(?:BBATCH[ \t]*\(ERROR\)|error)[ \t]*:"
+        r"|^[ \t]*(?:Unknown function name[ \t]*:|Interpretation aborted\b)"
+        r"|\b[1-9]\d*[ \t]+errors?\b",
+        output,
+        re.IGNORECASE | re.MULTILINE,
+    ) is not None
+
+
 @dataclass
 class BbatchResult:
     """Result from a bbatch command execution."""
@@ -74,7 +87,7 @@ class BbatchWrapper:
             timeout: Command timeout in seconds. Defaults to settings.
         """
         self.bbatch_path = bbatch_path or settings.bbatch_path
-        self.timeout = timeout or settings.command_timeout
+        self.timeout = settings.command_timeout if timeout is None else timeout
         self._process: asyncio.subprocess.Process | None = None
 
     async def execute(self, commands: str | list[str]) -> BbatchResult:
@@ -97,6 +110,7 @@ class BbatchWrapper:
 
         logger.debug(f"Executing bbatch commands: {command_str!r}")
 
+        process = None
         try:
             process = await asyncio.create_subprocess_exec(
                 str(self.bbatch_path),
@@ -114,8 +128,12 @@ class BbatchWrapper:
             output = stdout.decode("utf-8", errors="replace")
             error_output = stderr.decode("utf-8", errors="replace") if stderr else None
 
-            # Check for errors in output
-            success = process.returncode == 0 and "ERROR" not in output.upper()
+            # An aborted interpretation can still exit with status zero.
+            success = (
+                process.returncode == 0
+                and not _output_indicates_error(output)
+                and not _output_indicates_error(error_output or "")
+            )
 
             return BbatchResult(
                 success=success,
@@ -124,7 +142,17 @@ class BbatchWrapper:
                 command=command_str,
             )
 
-        except asyncio.TimeoutError:
+        except TimeoutError:
+            if process is not None:
+                with suppress(ProcessLookupError):
+                    process.kill()
+                # A descendant can keep the pipes open after the child exits.
+                try:
+                    async with asyncio.timeout(1):
+                        await process.wait()
+                except TimeoutError:
+                    if process.returncode is None:
+                        logger.warning("bbatch exit not confirmed after kill")
             logger.error(f"bbatch command timed out after {self.timeout}s")
             return BbatchResult(
                 success=False,
